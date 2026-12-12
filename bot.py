@@ -77,7 +77,7 @@ WELCOME = (
 )
 
 HELP = (
-    "شو بفكّ: base64, zlib, bz2, lzma, marshal, pickle.\n"
+    "شو بفكّ: base64, base32, zlib, bz2, lzma, marshal, pickle.\n"
     "الحد: ملف لحد {kb} ك.ب، وفكّ لحد {layers} طبقة، ووقت {to} ثانية.\n"
     "عندك {rate} طلبات كل {window} دقيقة.\n"
     "طبقة pickle بتنفك بوضع آمن: ما بينفّذ ولا سطر من الكود."
@@ -88,7 +88,15 @@ MSG_TOO_BIG = "الملف كبير كتير (الحد {kb} ك.ب). صغّره و
 MSG_TOO_BIG_TEXT = "النص طويل كتير (الحد {kb} ك.ب). ابعته كملف."
 MSG_BUSY = "مشغول شوي هلق. جرّب بعد دقيقة."
 MSG_RATE = "هدّي شوي 😅 كتير طلبات. جرّب بعد {m} دقيقة."
-MSG_NO_LAYERS = "هاد الملف ما فيه ولا طبقة مشفّرة. ابعتلي النسخة المشفّرة نفسها."
+MSG_NO_LAYERS = (
+    "هاد الملف ما فيه ولا طبقة مشفّرة. ابعتلي النسخة المشفّرة نفسها.\n"
+    "— تشخيص —\n"
+    "الحجم: {size} بايت\n"
+    "أول {n} بايت (hex): {hexs}\n"
+    "أول {n} بايت (escaped): {esc}\n"
+    "المحرّك: {core}\n"
+    "المفسّرات: {interps}"
+)
 MSG_EMPTY = "ما وصلني شي. ابعت ملف أو الصق الكود."
 MSG_BAD = "ما زبطت. الملف تالف أو الطبقة مش من الأنواع اللي بفكّها."
 MSG_TIMEOUT = "فك التشفير طال أكتر من {s} ثانية، فوقّفت."
@@ -310,8 +318,37 @@ def run_worker(interp, data, strip=0):
         raise WorkerError("bad worker output")
 
 
+def core_version():
+    """Which pydec_core.py this bot is actually running (diagnostics)."""
+    try:
+        import pydec_core
+        return getattr(pydec_core, "CORE_VERSION", "قديم (بلا رقم)")
+    except Exception as e:
+        return "ما بينقرا: %s" % e
+
+
+def head_report(data, n=60):
+    """Size + first n bytes of whatever actually reached the bot."""
+    head = bytes(data[:n])
+    return {
+        "size": len(data),
+        "n": len(head),
+        "hexs": " ".join("%02x" % b for b in head),
+        "esc": repr(head),
+        "core": core_version(),
+        "interps": AVAILABLE,
+    }
+
+
 def decode_bytes(data):
-    """Decode with the right interpreter. Returns (result_dict, interp) or None."""
+    """Decode with the right interpreter. Returns (result_dict, interp) or None.
+
+    A result that only peeled part of the chain and ended in binary is *not*
+    accepted while another interpreter might finish the job: marshal is
+    version-locked, so 3.12 happily returns the raw 3.11 blob as "text". Every
+    interpreter is tried and the one with the most layers wins; a disassembly
+    ends the search at once.
+    """
     head = data[:4]
     by_magic = [i for i in INTERPS if i.magic == head]
 
@@ -326,6 +363,7 @@ def decode_bytes(data):
             order.insert(0, (PRIMARY, 0))
 
     errors = []
+    best = None
     partial = None
     for interp, strip in order:
         try:
@@ -337,10 +375,17 @@ def decode_bytes(data):
             if res.get("error") == "too_large":
                 return {"ok": False, "error": "too_large"}, interp
             continue
-        if res.get("layers") and res.get("readable", True):
-            return res, interp
-        if res.get("layers") and partial is None:
+        n = len(res.get("layers") or [])
+        if n and res.get("readable", True):
+            if res.get("kind") == "disassembly":
+                return res, interp           # best possible: stop here
+            if best is None or n > len(best[0].get("layers") or []):
+                best = (res, interp)
+            continue
+        if n and partial is None:
             partial = (res, interp)          # peeled layers, unreadable tail
+    if best:
+        return best
     if partial:
         return partial
     if errors and all(e == "timeout" for e in errors):
@@ -380,7 +425,11 @@ def log(msg):
 
 
 def _caption(res, interp):
-    chain = " → ".join(res["layers"])
+    layers = res["layers"]
+    if len(layers) > 1 and len(set(layers)) == 1:
+        chain = "%s ×%d" % (layers[0], len(layers))     # loader inside a loader
+    else:
+        chain = " → ".join(layers)
     if len(chain) > 240:
         chain = chain[:237] + "..."
     n = len(res["layers"])
@@ -402,7 +451,10 @@ def handle_payload(chat_id, data, reply_to, filename_hint="decoded.py"):
         return
 
     if found is None:
-        send_text(chat_id, MSG_NO_LAYERS, reply_to)
+        diag = head_report(data)
+        log("no layers: size=%d core=%s interps=%s hex=%s"
+            % (diag["size"], diag["core"], diag["interps"], diag["hexs"]))
+        send_text(chat_id, MSG_NO_LAYERS.format(**diag), reply_to)
         return
     if not found.get("readable", True):
         chain = " → ".join(found["layers"])[:200]
@@ -416,6 +468,9 @@ def handle_payload(chat_id, data, reply_to, filename_hint="decoded.py"):
             send_text(chat_id, MSG_BAD, reply_to)
         return
 
+    log("decoded: %d bytes -> %d layers (%s, %s) via python %s"
+        % (len(data), len(found["layers"]), found.get("kind"), found.get("reason"),
+           interp.short))
     blob = base64.b64decode(found["output"])
     name = "decoded_disasm.txt" if found["kind"] == "disassembly" else filename_hint
     if not name.endswith((".py", ".txt")):
