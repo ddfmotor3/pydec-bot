@@ -268,6 +268,29 @@ write_env() {
   esac
 }
 
+# مسارات المفسّرات بتتحفظ بالـ.env وبينعملها export، مشان الـworker يلاقيها
+write_interpreter_paths() {
+  [ -f "$DEST/.env" ] || return 0
+  found_any=""
+  for v in 3.11 3.12 3.14; do
+    p="$(command -v "python$v" 2>/dev/null || true)"
+    [ -n "$p" ] || continue
+    key="PYDEC_PY${v/./}"
+    if grep -q "^$key=" "$DEST/.env"; then
+      sed -i "s|^$key=.*|$key=$p|" "$DEST/.env"
+    else
+      printf '%s=%s\n' "$key" "$p" >> "$DEST/.env"
+    fi
+    export "$key=$p"
+    found_any="$found_any $v"
+  done
+  if [ -n "$found_any" ]; then
+    say "مسارات المفسّرات انحفظت بالـ.env:$found_any"
+  else
+    warn "ما لقيت python3.11/3.12/3.14 على PATH — البوت بيدوّر لحاله وقت الإقلاع"
+  fi
+}
+
 # ---------------------------------------------------------------- ٥. اختبار
 self_test() {
   load_env
@@ -334,6 +357,7 @@ place_files
 install_interpreters
 pick_python
 write_env
+write_interpreter_paths
 self_test
 if [ "${PYDEC_SKIP_RUN:-0}" = "1" ]; then
   say "خلص كل شي (PYDEC_SKIP_RUN=1 فما شغّلت البوت)"
