@@ -102,6 +102,23 @@ curl -sL https://raw.githubusercontent.com/ddfmotor3/pydec-bot/main/install.sh |
 بتقدر كمان تنزّل `install.sh` وتشغّلو بـ`bash install.sh` — نفس الشي، وبيعرف
 يشتغل من جوّا مجلد المشروع إذا الملفات جانبو.
 
+إذا ما قدر يقرا التوكن من الطرفية (بيصير مع `curl | bash` على تيرمكس)، بيوقف
+وبيقلك شو تعمل — **ما بيشغّل البوت بلا توكن**. الطرق اللي بتشتغل دايماً:
+
+```bash
+# نزّل الملف وشغّلو
+curl -sLO https://raw.githubusercontent.com/ddfmotor3/pydec-bot/main/install.sh
+bash install.sh
+
+# أو بمرة وحدة، بدون سؤال
+curl -sLO https://raw.githubusercontent.com/ddfmotor3/pydec-bot/main/install.sh
+TELEGRAM_BOT_TOKEN='123456789:AA...' bash install.sh
+```
+
+التوكن بيجي من أول وسيط (`bash install.sh 123:AA...`)، أو من
+`TELEGRAM_BOT_TOKEN`، أو من السؤال — وكل مرة بينحفظ بالـ`.env`. وإذا كان
+محفوظ من قبل، ما بيسأل: بيقراه من الملف وبيشغّل.
+
 شغّلو تاني وقت ما بدك: بيحدّث الملفات، بيحافظ على `.env`، وبيعيد تشغيل البوت
 (بيوقف النسخة القديمة لحاله). ما بيطبع التوكن بأي رسالة.
 
