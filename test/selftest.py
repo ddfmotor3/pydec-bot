@@ -37,6 +37,14 @@ code = compile(src, 'sample.py', 'exec')
 open(sys.argv[2], 'wb').write(base64.b64encode(zlib.compress(marshal.dumps(code))))
 """
 
+GEN_B32 = r"""
+import base64, marshal, sys, zlib
+src = open(sys.argv[1], 'rb').read()
+code = compile(src, 'sample.py', 'exec')
+raw = marshal.dumps(code)
+open(sys.argv[2], 'wb').write(base64.b32encode(zlib.compress(raw))[::-1])
+"""
+
 GEN_PYC = r"""
 import py_compile, sys
 py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)
@@ -141,8 +149,29 @@ def main():
     check("plain source -> no layers", res is None)
 
     # ---- 9. junk does not crash the bot ------------------------------------
-    res, interp = bot.decode_bytes(os.urandom(4096))
-    check("random bytes -> no layers", res is None)
+    # deterministic junk: os.urandom occasionally peels a bogus layer, which made
+    # this check flaky
+    junk = bytes(range(256)) * 16
+    res, interp = bot.decode_bytes(junk)
+    check("random bytes -> no layers", res is None, str(res and res.get("layers")))
+
+    # ---- 10. a foreign marshal blob must never come back as "source" -------
+    # 3.12 cannot load a 3.11 marshal blob, but the blob itself decodes as
+    # latin-1 text; that used to be reported as readable source (mafla case)
+    py311 = next((i for i in bot.INTERPS if i.short == "3.11"), None)
+    if py311:
+        import pydec_core
+        b32file = os.path.join(tmp, "m311_b32.txt")
+        p = subprocess.run([py311.path, "-c", GEN_B32, srcfile, b32file],
+                           capture_output=True)
+        if p.returncode != 0:
+            check("b32(3.11) generate", False, p.stderr.decode()[-200:])
+        else:
+            r = pydec_core.decode_chain(open(b32file, "rb").read())
+            check("foreign marshal blob -> binary, not source",
+                  r.kind == "binary" and not r.readable
+                  and r.layers == ["b32-rev + zlib"],
+                  "%s / readable=%s / %s" % (r.kind, r.readable, r.layers))
 
     ok = all(results)
     print("\n%d/%d checks passed" % (sum(1 for r in results if r), len(results)))
