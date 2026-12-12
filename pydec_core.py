@@ -86,6 +86,14 @@ def _plausible_payload(obj):
 DEFAULT_MAX_LAYERS = 200
 DEFAULT_MAX_OUTPUT = 4 * 1024 * 1024  # 4 MiB per layer
 
+# bumped whenever the layer list changes; the bot prints it in diagnostics so a
+# stale copy on a device is obvious at a glance
+CORE_VERSION = "2.4-b32"
+
+# every layer kind this engine can peel (base32 variants included)
+LAYER_KINDS = ("b64", "b64-rev", "b32", "b32-rev", "zlib", "bz2", "lzma",
+               "marshal", "pickle")
+
 
 class DecodeTooLarge(Exception):
     """Raised when a layer would expand past max_output_bytes."""
@@ -340,6 +348,23 @@ class Result(object):
         return " -> ".join(self.layers)
 
 
+def _control_ratio(text):
+    if not text:
+        return 1.0
+    bad = sum(1 for ch in text if not (ch.isprintable() or ch in "\n\r\t"))
+    return bad / len(text)
+
+
+def _binary_note(raw):
+    """Final layer is binary, not text: report it instead of pretending."""
+    head = raw[:64]
+    hexs = " ".join("%02x" % b for b in head)
+    return ("# PY-DEC: the last layer is binary, not text.\n"
+            "# This is what a marshal blob from a different Python version looks like.\n"
+            "# size: %d bytes\n"
+            "# first %d bytes (hex):\n%s\n" % (len(raw), len(head), hexs))
+
+
 def _final_text(final, layers):
     if isinstance(final, CODE_TYPE):
         buf = io.StringIO()
@@ -368,10 +393,16 @@ def _final_text(final, layers):
         return head + buf.getvalue(), "disassembly"
 
     if isinstance(final, (bytes, bytearray)):
+        raw = bytes(final)
         try:
-            return bytes(final).decode("utf-8"), "source"
+            txt = raw.decode("utf-8")
         except Exception:
-            return bytes(final).decode("latin-1"), "source"
+            return _binary_note(raw), "binary"
+        # a marshal blob of another CPython version decodes as latin-1 "text"
+        # that is mostly control characters; that is not source, say so
+        if _control_ratio(txt) > 0.05:
+            return _binary_note(raw), "binary"
+        return txt, "source"
 
     if isinstance(final, str):
         return final, "source"
