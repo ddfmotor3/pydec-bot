@@ -73,6 +73,7 @@ def main():
         "layers": res.layers,
         "kind": res.kind,
         "readable": res.readable,
+        "template": res.template,
         "reason": res.reason,
         "size": len(out),
         "output": base64.b64encode(out).decode("ascii"),
