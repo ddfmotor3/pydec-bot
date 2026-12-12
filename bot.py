@@ -226,6 +226,19 @@ def _candidates():
                     p = os.path.join(uv_root, entry, "bin", "python%s" % ver)
                     if os.path.exists(p):
                         out.append(p)
+    # interpreters unpacked inside the app directory (e.g. by a build step)
+    for base in (os.environ.get("PYDEC_PY_DIR"), os.path.join(HERE, ".python"),
+                 os.path.join(os.getcwd(), ".python")):
+        if not base or not os.path.isdir(base):
+            continue
+        for entry in sorted(os.listdir(base)):
+            bindir = os.path.join(base, entry, "bin")
+            if not os.path.isdir(bindir):
+                continue
+            for name in sorted(os.listdir(bindir)):
+                if name.startswith("python3."):
+                    out.append(os.path.join(bindir, name))
+
     seen, uniq = set(), []
     for p in out:
         if p not in seen:
