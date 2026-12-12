@@ -1,60 +1,295 @@
 #!/usr/bin/env bash
-# Install the PY-DEC bot on a Linux box (VPS, home server, container).
-# Creates a venv-free setup: the bot is standard library only, it just needs the
-# two interpreters and a .env file.
-set -euo pipefail
+# PY-DEC بوت تيليغرام — مثبّت بضغطة وحدة (أندرويد/تيرمكس، أو لينكس).
+#
+#   curl -sL https://raw.githubusercontent.com/ddfmotor3/pydec-bot/main/install.sh | bash
+#
+# أو نزّل الملف وشغّلو:  bash install.sh
+#
+# بيعمل كل شي من الصفر: بينزّل الريبو، بيثبّت بايثون (وعلى تيرمكس كمان ٣.١١
+# و٣.١٢ من TUR)، بياخد التوكن منك مرة وحدة، وبعدها بيشغّل البوت.
+# إذا شغّلتو تاني: بيحدّث الملفات، بيحافظ على .env، وبيعيد تشغيل البوت.
+#
+# متغيّرات للاختبار بس: PYDEC_SKIP_RUN=1 (ما يشغّل البوت)، PYDEC_API_ROOT.
 
-cd "$(dirname "$0")"
+set -u
 
-say() { printf '\033[1;36m▸\033[0m %s\n' "$*"; }
-die() { printf '\033[1;31m✘\033[0m %s\n' "$*" >&2; exit 1; }
+REPO="ddfmotor3/pydec-bot"
+BRANCH="main"
+ZIP_URL="https://codeload.github.com/$REPO/zip/refs/heads/$BRANCH"
+DEST="$HOME/pydec-bot"
+TTY="/dev/tty"
 
-need_py() { command -v "$1" >/dev/null 2>&1; }
+say()  { printf '\033[1;36m▸\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m!\033[0m %s\n' "$*"; }
+die()  { printf '\033[1;31m✘\033[0m %s\n' "$*" >&2; exit 1; }
 
-PY312=""
-PY314=""
+# الستدن هو السكربت نفسه لما يشتغل بـcurl | bash، فالأسئلة لازم تقرا من الطرفية
+has_tty() { ( exec <"$TTY" ) 2>/dev/null; }
 
-for c in python3.12 python3; do
-  if need_py "$c" && "$c" -c 'import sys;sys.exit(0 if sys.version_info[:2]==(3,12) else 1)' 2>/dev/null; then
-    PY312="$(command -v "$c")"; break
-  fi
-done
-for c in python3.14; do
-  if need_py "$c"; then PY314="$(command -v "$c")"; fi
-done
+ask() {
+  ASK_REPLY=""
+  has_tty || return 0
+  printf '%s' "$1" >&2
+  ASK_REPLY="$( ( IFS= read -r line <"$TTY"; printf '%s' "$line" ) 2>/dev/null )" || ASK_REPLY=""
+}
 
-if [ -z "$PY312" ] || [ -z "$PY314" ]; then
-  if command -v uv >/dev/null 2>&1; then
-    say "installing interpreters with uv"
-    uv python install 3.12 3.14
+is_termux() {
+  [ -n "${TERMUX_VERSION:-}" ] && return 0
+  case "${PREFIX:-}" in *com.termux*) return 0 ;; esac
+  [ -d /data/data/com.termux ] && return 0
+  return 1
+}
+
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+  command -v sudo >/dev/null 2>&1 && SUDO="sudo"
+fi
+
+# ---------------------------------------------------------------- ١. الأدوات
+install_tools() {
+  if is_termux; then
+    say "تثبيت الأدوات الأساسية (python, unzip, curl)"
+    pkg install -y python unzip curl >/dev/null 2>&1 \
+      || pkg install -y python unzip curl \
+      || die "ما زبط pkg install — جرّب: pkg update && pkg install -y python unzip curl"
   else
-    say "uv not found — installing it into ~/.local/bin"
-    curl -fsSL https://astral.sh/uv/install.sh | sh
-    export PATH="$HOME/.local/bin:$PATH"
-    uv python install 3.12 3.14
+    if command -v python3 >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 \
+       && { command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; }; then
+      say "الأدوات موجودة (python3, unzip, curl/wget)"
+      return 0
+    fi
+    say "تثبيت الأدوات الأساسية (python3, unzip, curl)"
+    if command -v apt-get >/dev/null 2>&1; then
+      $SUDO apt-get update -qq >/dev/null 2>&1 || true
+      $SUDO apt-get install -y -qq python3 unzip curl ca-certificates >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+      $SUDO dnf install -y -q python3 unzip curl >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+      $SUDO yum install -y -q python3 unzip curl >/dev/null 2>&1 || true
+    elif command -v apk >/dev/null 2>&1; then
+      $SUDO apk add --no-cache python3 unzip curl >/dev/null 2>&1 || true
+    elif command -v pacman >/dev/null 2>&1; then
+      $SUDO pacman -Sy --noconfirm --needed python unzip curl >/dev/null 2>&1 || true
+    else
+      warn "ما عرفت مدير الحزم — بدّك تثبّت python3 وunzip وcurl بإيدك"
+    fi
+    command -v python3 >/dev/null 2>&1 || die "بايثون مش موجود. ثبّتو وبعدين شغّل الملف تاني."
   fi
-  [ -n "$PY312" ] || PY312="$(uv python find 3.12)"
-  [ -n "$PY314" ] || PY314="$(uv python find 3.14)"
+}
+
+# ---------------------------------------------------------------- ٢. الملفات
+fetch_repo() {
+  HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
+  if [ -f "$HERE/bot.py" ] && [ -f "$HERE/pydec_core.py" ]; then
+    SRC="$HERE"
+    say "عم نستخدم الملفات اللي جانب السكربت: $SRC"
+    return 0
+  fi
+
+  TMP="$(mktemp -d)"
+  ZIP="$TMP/pydec.zip"
+  say "تنزيل الريبو من GitHub"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$ZIP_URL" -o "$ZIP" || die "ما نزل الزيب. جرّب: curl -fsSL $ZIP_URL -o pydec.zip"
+  else
+    wget -q "$ZIP_URL" -O "$ZIP" || die "ما نزل الزيب (wget)"
+  fi
+  command -v unzip >/dev/null 2>&1 || die "unzip مش موجود — ثبّتو وشغّل الملف تاني"
+  unzip -q -o "$ZIP" -d "$TMP" || die "الزيب تالف"
+  SRC="$(find "$TMP" -maxdepth 1 -type d -name 'pydec-bot-*' | head -1)"
+  [ -n "$SRC" ] && [ -f "$SRC/bot.py" ] || die "ما لقيت الملفات جوا الزيب"
+  say "انفك الزيب"
+}
+
+# بينسخ الملفات على ~/pydec-bot بدون ما يلمس .env
+place_files() {
+  [ -f "$SRC/bot.py" ] || die "ما لقيت bot.py بـ$SRC"
+  # ننسخ لمرحلة أول، هيك إذا السكربت عم يشتغل من نفس المجلد ما بيمسح حالو
+  STAGE="$(mktemp -d)"
+  for item in "$SRC"/* "$SRC"/.[!.]*; do
+    [ -e "$item" ] || continue
+    base="$(basename "$item")"
+    case "$base" in
+      .env|.git|.github|__pycache__|.bot.pid) continue ;;
+    esac
+    cp -R "$item" "$STAGE/$base" || die "ما قدرت أنسخ $base"
+  done
+  [ -f "$STAGE/bot.py" ] || die "النسخ ما زبط"
+
+  mkdir -p "$DEST" || die "ما قدرت أعمل $DEST"
+  KEEP=""
+  if [ -f "$DEST/.env" ]; then
+    KEEP="$(mktemp)"
+    cp "$DEST/.env" "$KEEP"
+  fi
+  for item in "$STAGE"/* "$STAGE"/.[!.]*; do
+    [ -e "$item" ] || continue
+    base="$(basename "$item")"
+    rm -rf "$DEST/$base"
+    mv "$item" "$DEST/$base" || die "ما قدرت أحط $base"
+  done
+  rm -rf "$STAGE"
+  if [ -n "$KEEP" ]; then
+    cp "$KEEP" "$DEST/.env" && chmod 600 "$DEST/.env"
+    rm -f "$KEEP"
+    say "الـ.env القديم محفوظ متل ما هو"
+  fi
+  for f in bot.py pydec_core.py worker.py; do
+    [ -f "$DEST/$f" ] || die "$f مش موجود بـ$DEST"
+  done
+  say "الملفات بـ$DEST"
+}
+
+# ---------------------------------------------------------------- ٣. بايثون
+have() { command -v "$1" >/dev/null 2>&1; }
+
+install_interpreters() {
+  if is_termux; then
+    if have python3.11 && have python3.12; then
+      say "بايثون ٣.١١ و٣.١٢ موجودين"
+    else
+      say "تثبيت ٣.١١ و٣.١٢ من TUR (اختياري، بياخد شوي)"
+      pkg install -y tur-repo >/dev/null 2>&1 || true
+      pkg install -y python3.11 python3.12 >/dev/null 2>&1 || true
+      if have python3.11 || have python3.12; then
+        say "انركّبوا:$(have python3.11 && printf ' 3.11'; have python3.12 && printf ' 3.12')"
+      else
+        warn "ما زبط تركيب ٣.١١/٣.١٢ — البوت بيمشي على اللي موجود،"
+        warn "وبيقول بصراحة إذا الطبقة من إصدار بايثون ناقص"
+      fi
+    fi
+  else
+    missing=""
+    for v in 3.11 3.12; do have "python$v" || missing="$missing $v"; done
+    if [ -n "$missing" ]; then
+      if have uv; then
+        say "تثبيت بايثون$missing بـuv"
+        uv python install $missing >/dev/null 2>&1 || warn "uv ما زبط"
+      elif have python3.12 && have python3.11; then
+        :
+      else
+        warn "بايثون$missing مش موجود. إذا بدك فكّ marshal من ٣.١١ و٣.١٢، ثبّتهم"
+        warn "(مثال: apt install python3.11 python3.12، أو uv python install 3.11 3.12)"
+      fi
+    fi
+  fi
+}
+
+pick_python() {
+  for c in python3 python; do
+    if have "$c"; then
+      PY="$(command -v "$c")"
+      break
+    fi
+  done
+  [ -n "${PY:-}" ] || die "ما لقيت بايثون"
+  VER="$("$PY" -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])' 2>/dev/null || echo "?")"
+  "$PY" -c 'import sys;sys.exit(0 if sys.version_info>=(3,9) else 1)' \
+    || die "بدنا بايثون ٣.٩ أو أحدث (الموجود $VER)"
+  say "بايثون $VER"
+}
+
+# ---------------------------------------------------------------- ٤. التوكن
+write_env() {
+  TOKEN=""
+  if [ -f "$DEST/.env" ]; then
+    TOKEN="$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' "$DEST/.env" | head -1 | tr -d '\r')"
+  fi
+  case "$TOKEN" in
+    [0-9]*:[A-Za-z0-9_-]*) say "التوكن موجود بالـ.env — ما في داعي تدخلو"; return 0 ;;
+  esac
+
+  TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+  if [ -z "$TOKEN" ]; then
+    ask "الصق توكن BotFather وبعدين Enter: "
+    TOKEN="$ASK_REPLY"
+  fi
+  if [ -z "$TOKEN" ]; then
+    if [ -r "$TTY" ]; then
+      die "ما دخلت توكن."
+    else
+      die "بدي التوكن. نزّل الملف وشغّلو بـbash install.sh، أو حط التوكن بمتغيّر TELEGRAM_BOT_TOKEN."
+    fi
+  fi
+  case "$TOKEN" in
+    [0-9]*:[A-Za-z0-9_-]*) : ;;
+    *) die "شكل التوكن غلط — لازم يكون رقم:حروف (من @BotFather)" ;;
+  esac
+
+  [ -f "$DEST/.env" ] || cp "$DEST/.env.example" "$DEST/.env" 2>/dev/null || : > "$DEST/.env"
+  grep -q '^TELEGRAM_BOT_TOKEN=' "$DEST/.env" \
+    && sed -i "s|^TELEGRAM_BOT_TOKEN=.*|TELEGRAM_BOT_TOKEN=$TOKEN|" "$DEST/.env" \
+    || printf 'TELEGRAM_BOT_TOKEN=%s\n' "$TOKEN" >> "$DEST/.env"
+  chmod 600 "$DEST/.env"
+  unset TOKEN
+  say "التوكن انحفظ بـ$DEST/.env (صلاحية ٦٠٠)"
+}
+
+# ---------------------------------------------------------------- ٥. اختبار
+self_test() {
+  say "فحص سريع"
+  ( cd "$DEST" && "$PY" -m py_compile bot.py pydec_core.py worker.py ) \
+    || die "في ملف بايثون ما بينقرا"
+  ( cd "$DEST" && "$PY" - <<'PY'
+import base64, sys, zlib
+sys.path.insert(0, ".")
+import pydec_core
+src = b"print('ok')\n"
+r = pydec_core.decode_chain(base64.b64encode(zlib.compress(src)))
+assert r.layer_count == 1 and r.output.encode() == src, "decode failed"
+print("  فكّ التجربة: تمام · المحرّك:", pydec_core.CORE_VERSION)
+PY
+  ) || die "فكّ التجربة فشل"
+  found=""
+  for v in 3.11 3.12 3.13 3.14; do have "python$v" && found="$found $v"; done
+  say "المفسّرات على الجهاز:${found:- (بس الأساسي)}"
+}
+
+# ---------------------------------------------------------------- ٦. التشغيل
+stop_old() {
+  PIDFILE="$DEST/.bot.pid"
+  if [ -f "$PIDFILE" ]; then
+    old="$(cat "$PIDFILE" 2>/dev/null || echo "")"
+    if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+      say "في نسخة شغالة (pid $old) — بوقفها وبشغّل الجديدة"
+      kill "$old" 2>/dev/null || true
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$old" 2>/dev/null || break
+        sleep 0.5
+      done
+      kill -9 "$old" 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE"
+  fi
+}
+
+start_bot() {
+  if have termux-wake-lock; then
+    termux-wake-lock >/dev/null 2>&1 && say "wake-lock شغّال" || warn "termux-wake-lock ما زبط"
+  elif is_termux; then
+    warn "termux-api مش مركّب، فالأندرويد ممكن يجمّد البوت لما تنطفي الشاشة."
+    warn "اختياري: pkg install -y termux-api"
+  fi
+  if is_termux; then
+    warn "خلي التلفون عالشاحن وعلى الواي فاي، ووقّف battery optimization عن Termux."
+  fi
+  say "بشغّل البوت — سكّر Termux بينطفي، وCtrl-C بيوقّفو"
+  cd "$DEST" || die "ما قدرت أدخل $DEST"
+  echo "$$" > "$DEST/.bot.pid"
+  exec "$PY" bot.py
+}
+
+# ---------------------------------------------------------------- main
+install_tools
+fetch_repo
+place_files
+install_interpreters
+pick_python
+write_env
+self_test
+if [ "${PYDEC_SKIP_RUN:-0}" = "1" ]; then
+  say "خلص كل شي (PYDEC_SKIP_RUN=1 فما شغّلت البوت)"
+  exit 0
 fi
-
-say "python 3.12 -> $PY312"
-say "python 3.14 -> $PY314"
-
-if [ ! -f .env ]; then
-  cp .env.example .env
-  say "wrote .env — put the BotFather token in TELEGRAM_BOT_TOKEN"
-fi
-
-# shellcheck disable=SC1091
-set -a; . ./.env; set +a
-export PYDEC_PY312="$PY312" PYDEC_PY314="$PY314"
-
-if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
-  die "TELEGRAM_BOT_TOKEN is empty in .env — get one from @BotFather first"
-fi
-
-say "self-test"
-"$PY312" test/selftest.py
-
-say "starting the bot (Ctrl-C to stop)"
-exec "$PY312" bot.py
+stop_old
+start_bot
