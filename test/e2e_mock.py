@@ -117,7 +117,7 @@ BLOB_FILE = BLOB
 def _msg(update_id, chat_id, **extra):
     m = {"message_id": update_id, "date": int(time.time()),
          "chat": {"id": chat_id, "type": "private"},
-         "from": {"id": chat_id, "is_bot": False, "first_name": "Dave"}}
+         "from": {"id": chat_id, "is_bot": False, "first_name": "Tester"}}
     m.update(extra)
     return {"update_id": update_id, "message": m}
 
