@@ -86,19 +86,32 @@
 | فكّات متزامنة | ٢ | `PYDEC_PARALLEL` |
 | بورت صحة (اختياري) | مطفّي | `PYDEC_HEALTH_PORT` |
 
-## التشغيل
+## التشغيل — سطر واحد
+
+```bash
+curl -sL https://raw.githubusercontent.com/ddfmotor3/pydec-bot/main/install.sh | bash
+```
+
+بيسألك توكن @BotFather مرة وحدة، وبعدها كل شي لحاله:
+
+1. بيثبّت python وunzip وcurl (وعلى تيرمكس كمان ٣.١١ و٣.١٢ من TUR إذا ناقصين).
+2. بينزّل الريبو من GitHub وبيفكّو بـ`~/pydec-bot`.
+3. بيحفظ التوكن بـ`~/pydec-bot/.env` بصلاحية ٦٠٠.
+4. بيعمل فحص سريع، بياخد wake-lock، وبيشغّل البوت.
+
+بتقدر كمان تنزّل `install.sh` وتشغّلو بـ`bash install.sh` — نفس الشي، وبيعرف
+يشتغل من جوّا مجلد المشروع إذا الملفات جانبو.
+
+شغّلو تاني وقت ما بدك: بيحدّث الملفات، بيحافظ على `.env`، وبيعيد تشغيل البوت
+(بيوقف النسخة القديمة لحاله). ما بيطبع التوكن بأي رسالة.
+
+أو يدوي (لينكس، بدون السكربت):
 
 ```bash
 cp .env.example .env
 # حط التوكن من @BotFather بـ TELEGRAM_BOT_TOKEN
-./install.sh                 # بيثبّت ٣.١٢ و٣.١٤ (عبر uv) وبعمل self-test وبشغّل
-```
-
-أو يدوي:
-
-```bash
-uv python install 3.12 3.14
-PYDEC_PY312=$(uv python find 3.12) PYDEC_PY314=$(uv python find 3.14) \
+uv python install 3.11 3.12 3.14
+PYDEC_PY311=$(uv python find 3.11) PYDEC_PY312=$(uv python find 3.12) \
   TELEGRAM_BOT_TOKEN=123:abc python3.12 bot.py
 ```
 
@@ -154,8 +167,8 @@ bot.py          بوت تيليغرام (long polling، حدود، رسائل ع
 pydec_core.py   محرك فك الطبقات (نسخة هيدلس من pydec + حماية)
 worker.py       مشغّل الفك بحدود نظام، بينادى بمفسّر محدد
 Dockerfile      صورة فيها ٣.١٢ و٣.١٤
-install.sh      تثبيت وتشغيل على سيرفر
+install.sh      مثبّت بضغطة: بينزّل الريبو، بيثبّت بايثون، بياخد التوكن، بيشغّل
 .env.example    كل الإعدادات
-termux-install.sh  تثبيت على أندرويد/تيرمكس (بايثون + ٣.١١/٣.١٢ من TUR)
+termux-install.sh  نسخة قديمة خاصة بتيرمكس (install.sh بيغطيها)
 test/           selftest + e2e على Bot API مزيّف
 ```
