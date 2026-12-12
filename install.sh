@@ -13,6 +13,8 @@
 
 set -u
 
+TOKEN_ARG="${1:-}"     # bash install.sh <token>  (اختياري)
+
 REPO="ddfmotor3/pydec-bot"
 BRANCH="main"
 ZIP_URL="https://codeload.github.com/$REPO/zip/refs/heads/$BRANCH"
@@ -190,43 +192,86 @@ pick_python() {
 }
 
 # ---------------------------------------------------------------- ٤. التوكن
-write_env() {
-  TOKEN=""
-  if [ -f "$DEST/.env" ]; then
-    TOKEN="$(sed -n 's/^TELEGRAM_BOT_TOKEN=//p' "$DEST/.env" | head -1 | tr -d '\r')"
-  fi
-  case "$TOKEN" in
-    [0-9]*:[A-Za-z0-9_-]*) say "التوكن موجود بالـ.env — ما في داعي تدخلو"; return 0 ;;
-  esac
+env_token() {
+  [ -f "$DEST/.env" ] || return 0
+  sed -n 's/^TELEGRAM_BOT_TOKEN=//p' "$DEST/.env" 2>/dev/null | head -1 | tr -d '\r'
+}
 
-  TOKEN="${TELEGRAM_BOT_TOKEN:-}"
-  if [ -z "$TOKEN" ]; then
+load_env() {
+  [ -f "$DEST/.env" ] || return 0
+  set -a
+  # shellcheck disable=SC1090
+  . "$DEST/.env" >/dev/null 2>&1 || true
+  set +a
+}
+
+# المكان الوحيد اللي بيتأكد من التوكن: القيمة المحفوظة بالـ.env، ولازم تكون
+# مش فاضية وبشكل توكن صحيح. كل الفحوصات بالسكربت بتمرق من هون.
+token_ok() {
+  case "$(env_token)" in
+    [0-9]*:[A-Za-z0-9_-]*) return 0 ;;
+  esac
+  return 1
+}
+
+# التوكن بتيجي من: الوسيط الأول، أو متغيّر TELEGRAM_BOT_TOKEN، أو سؤال، أو .env
+# التوكن بتيجي من: الوسيط الأول، أو متغيّر TELEGRAM_BOT_TOKEN، أو سؤال، أو .env
+# وكل مرة بتنحفظ بالـ.env — حتى لو جت من متغيّر، مشان تشتغل المرة الجاية بلا سؤال
+write_env() {
+  if token_ok; then
+    say "التوكن محفوظ من قبل — ما في داعي تدخلو"
+    return 0
+  fi
+  TOKEN=""
+
+  if [ -n "${TOKEN_ARG:-}" ]; then
+    TOKEN="$TOKEN_ARG"
+  elif [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
+    TOKEN="$TELEGRAM_BOT_TOKEN"
+  else
     ask "الصق توكن BotFather وبعدين Enter: "
     TOKEN="$ASK_REPLY"
   fi
+
   if [ -z "$TOKEN" ]; then
-    if [ -r "$TTY" ]; then
-      die "ما دخلت توكن."
-    else
-      die "بدي التوكن. نزّل الملف وشغّلو بـbash install.sh، أو حط التوكن بمتغيّر TELEGRAM_BOT_TOKEN."
-    fi
+    printf '\n' >&2
+    printf '\033[1;31m✘\033[0m ما وصلني توكن، وما بشغّل البوت بلا توكن.\n' >&2
+    printf '\n' >&2
+    printf 'الطريق اللي بيشتغل دايماً (على تيرمكس أو غيره):\n' >&2
+    printf '  curl -sLO https://raw.githubusercontent.com/ddfmotor3/pydec-bot/main/install.sh\n' >&2
+    printf '  bash install.sh\n' >&2
+    printf '\nأو بمرة وحدة بدون سؤال:\n' >&2
+    printf '  curl -sLO https://raw.githubusercontent.com/ddfmotor3/pydec-bot/main/install.sh\n' >&2
+    printf "  TELEGRAM_BOT_TOKEN='التوكن-تبعك' bash install.sh\n" >&2
+    printf '\n(التوكن من @BotFather، شغلو متل 123456789:AA...) \n' >&2
+    exit 1
   fi
+
   case "$TOKEN" in
     [0-9]*:[A-Za-z0-9_-]*) : ;;
-    *) die "شكل التوكن غلط — لازم يكون رقم:حروف (من @BotFather)" ;;
+    *) die "شكل التوكن غلط — لازم يكون رقم:حروف (من @BotFather)، بلا مسافات ولا علامات تنصيص" ;;
   esac
 
   [ -f "$DEST/.env" ] || cp "$DEST/.env.example" "$DEST/.env" 2>/dev/null || : > "$DEST/.env"
-  grep -q '^TELEGRAM_BOT_TOKEN=' "$DEST/.env" \
-    && sed -i "s|^TELEGRAM_BOT_TOKEN=.*|TELEGRAM_BOT_TOKEN=$TOKEN|" "$DEST/.env" \
-    || printf 'TELEGRAM_BOT_TOKEN=%s\n' "$TOKEN" >> "$DEST/.env"
+  if grep -q '^TELEGRAM_BOT_TOKEN=' "$DEST/.env"; then
+    sed -i "s|^TELEGRAM_BOT_TOKEN=.*|TELEGRAM_BOT_TOKEN=$TOKEN|" "$DEST/.env"
+  else
+    printf 'TELEGRAM_BOT_TOKEN=%s\n' "$TOKEN" >> "$DEST/.env"
+  fi
   chmod 600 "$DEST/.env"
-  unset TOKEN
+  unset TOKEN TOKEN_ARG
   say "التوكن انحفظ بـ$DEST/.env (صلاحية ٦٠٠)"
+
+  case "$(env_token)" in
+    [0-9]*:[A-Za-z0-9_-]*) : ;;
+    *) die "انحفظ التوكن بس ما انقرا من .env — شيّك الملف: $DEST/.env" ;;
+  esac
 }
 
 # ---------------------------------------------------------------- ٥. اختبار
 self_test() {
+  load_env
+  token_ok || die "ما في توكن بالـ.env — ما بشغّل البوت بلا توكن"
   say "فحص سريع"
   ( cd "$DEST" && "$PY" -m py_compile bot.py pydec_core.py worker.py ) \
     || die "في ملف بايثون ما بينقرا"
@@ -274,6 +319,9 @@ start_bot() {
     warn "خلي التلفون عالشاحن وعلى الواي فاي، ووقّف battery optimization عن Termux."
   fi
   say "بشغّل البوت — سكّر Termux بينطفي، وCtrl-C بيوقّفو"
+  load_env
+  token_ok || die "ما في توكن — البوت ما بينشغّل بلا توكن. شغّل: TELEGRAM_BOT_TOKEN='...' bash install.sh"
+  export TELEGRAM_BOT_TOKEN
   cd "$DEST" || die "ما قدرت أدخل $DEST"
   echo "$$" > "$DEST/.bot.pid"
   exec "$PY" bot.py
