@@ -385,6 +385,8 @@ def _caption(res, interp):
         chain = chain[:237] + "..."
     n = len(res["layers"])
     head = "✅ انشالت %d %s:\n%s" % (n, "طبقة" if n == 1 else "طبقات", chain)
+    if res.get("template"):
+        head += "\nالقالب: %s" % res["template"]
     return head + "\n(بايثون %s)" % interp.short
 
 
