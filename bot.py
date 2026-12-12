@@ -95,7 +95,15 @@ MSG_NO_LAYERS = (
     "أول {n} بايت (hex): {hexs}\n"
     "أول {n} بايت (escaped): {esc}\n"
     "المحرّك: {core}\n"
-    "المفسّرات: {interps}"
+    "المفسّرات: {interps}\n"
+    "الـworker: {worker}"
+)
+
+MSG_ENGINE_FAILED = (
+    "الملف وصل سليم، بس المحرّك ما قدر يشتغل على هالجهاز.\n"
+    "— تشخيص —\n"
+    "{worker}\n"
+    "جرّب تشغّل البوت بـ PYDEC_MEM_MB=0 (بيشيل حد الذاكرة عن الـworker)."
 )
 MSG_EMPTY = "ما وصلني شي. ابعت ملف أو الصق الكود."
 MSG_BAD = "ما زبطت. الملف تالف أو الطبقة مش من الأنواع اللي بفكّها."
@@ -213,7 +221,7 @@ PROBE = ("import json,sys,importlib.util as u;"
 def _candidates():
     """Every interpreter path worth probing, explicit config first."""
     out = []
-    for var in ("PYDEC_PY312", "PYDEC_PY314", "PYDEC_PYTHONS"):
+    for var in ("PYDEC_PY311", "PYDEC_PY312", "PYDEC_PY314", "PYDEC_PYTHONS"):
         for part in (os.environ.get(var) or "").split(":"):
             if part.strip():
                 out.append(part.strip())
@@ -280,14 +288,14 @@ class WorkerError(Exception):
     pass
 
 
-def run_worker(interp, data, strip=0):
+def run_worker(interp, data, strip=0, mem_bytes=None):
     job = {
         "data": base64.b64encode(data).decode("ascii"),
         "max_layers": MAX_LAYERS,
         "max_output": MAX_OUTPUT,
         "strip": strip,
         "cpu_seconds": WORKER_CPU,
-        "mem_bytes": WORKER_MEM,
+        "mem_bytes": WORKER_MEM if mem_bytes is None else mem_bytes,
     }
     env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -340,6 +348,38 @@ def head_report(data, n=60):
     }
 
 
+_ATTEMPTS = threading.local()
+
+
+def attempts_summary():
+    """One short line per interpreter: what the worker did on the last job."""
+    rows = getattr(_ATTEMPTS, "rows", None) or []
+    return " · ".join(rows) if rows else "ما جرّبت ولا مفسّر"
+
+
+def all_workers_failed():
+    return bool(getattr(_ATTEMPTS, "all_failed", False))
+
+
+def _worker_once(interp, data, strip):
+    """Run one interpreter, retrying once without the address-space cap.
+
+    On Android/Termux RLIMIT_AS can kill CPython before it prints anything, so a
+    crash with no output is retried with mem_bytes=0 instead of being reported as
+    "no layers".
+    """
+    try:
+        return run_worker(interp, data, strip), None
+    except WorkerError as e:
+        msg = str(e)
+        if "crash" in msg and WORKER_MEM > 0:
+            try:
+                return run_worker(interp, data, strip, mem_bytes=0), None
+            except WorkerError as e2:
+                return None, "%s | retry: %s" % (msg, e2)
+        return None, msg
+
+
 def decode_bytes(data):
     """Decode with the right interpreter. Returns (result_dict, interp) or None.
 
@@ -362,20 +402,28 @@ def decode_bytes(data):
         if PRIMARY:
             order.insert(0, (PRIMARY, 0))
 
+    _ATTEMPTS.rows = []
+    _ATTEMPTS.all_failed = False
     errors = []
     best = None
     partial = None
     for interp, strip in order:
-        try:
-            res = run_worker(interp, data, strip)
-        except WorkerError as e:
-            errors.append(str(e))
+        res, err = _worker_once(interp, data, strip)
+        if err:
+            errors.append(err)
+            _ATTEMPTS.rows.append("%s ✘ %s" % (interp.short, err[:90]))
             continue
         if not res.get("ok"):
             if res.get("error") == "too_large":
+                _ATTEMPTS.rows.append("%s: الملف كبير" % interp.short)
                 return {"ok": False, "error": "too_large"}, interp
+            errors.append(str(res.get("error")))
+            _ATTEMPTS.rows.append("%s ✘ %s" % (interp.short, res.get("error")))
             continue
         n = len(res.get("layers") or [])
+        _ATTEMPTS.rows.append("%s: %d %s%s" % (
+            interp.short, n, "طبقة" if n == 1 else "طبقات",
+            " (ناتج غير مقروء)" if n and not res.get("readable", True) else ""))
         if n and res.get("readable", True):
             if res.get("kind") == "disassembly":
                 return res, interp           # best possible: stop here
@@ -390,6 +438,7 @@ def decode_bytes(data):
         return partial
     if errors and all(e == "timeout" for e in errors):
         raise WorkerError("timeout")
+    _ATTEMPTS.all_failed = bool(errors) and len(errors) == len(order)
     return None, None
 
 # ------------------------------------------------------------------ rate limit
@@ -451,9 +500,15 @@ def handle_payload(chat_id, data, reply_to, filename_hint="decoded.py"):
         return
 
     if found is None:
+        detail = attempts_summary()
+        if all_workers_failed():
+            log("worker failed on every interpreter: %s" % detail)
+            send_text(chat_id, MSG_ENGINE_FAILED.format(worker=detail), reply_to)
+            return
         diag = head_report(data)
-        log("no layers: size=%d core=%s interps=%s hex=%s"
-            % (diag["size"], diag["core"], diag["interps"], diag["hexs"]))
+        diag["worker"] = detail
+        log("no layers: size=%d core=%s interps=%s worker=[%s] hex=%s"
+            % (diag["size"], diag["core"], diag["interps"], detail, diag["hexs"]))
         send_text(chat_id, MSG_NO_LAYERS.format(**diag), reply_to)
         return
     if not found.get("readable", True):
