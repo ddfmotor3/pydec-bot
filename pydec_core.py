@@ -57,9 +57,13 @@ def _code_object_sane(co):
             return False
         if not isinstance(co.co_consts, tuple):
             return False
-        # walking the bytecode catches structurally broken objects
-        for _ in dis.get_instructions(co):
-            pass
+        # Walking the bytecode catches structurally broken objects. A code object
+        # from another Python version either raises here or misparses into
+        # standalone CACHE entries / unknown opcodes, so this also tells 3.11,
+        # 3.12 and 3.14 apart.
+        for ins in dis.get_instructions(co):
+            if ins.opname == "CACHE" or ins.opname.startswith("<"):
+                return False
         return True
     except Exception:
         return False
@@ -172,6 +176,67 @@ def _bounded_decompress(kind, data, limit):
     return out
 
 
+def _blob_like(b):
+    """Does this constant look like an encoded payload?"""
+    s = re.sub(rb"\s+", b"", b)
+    if len(s) < 40:
+        return False
+    if re.fullmatch(rb"[A-Z2-7=]+", s):
+        return True
+    return bool(re.fullmatch(rb"[A-Za-z0-9+/=_-]+", s))
+
+
+def _code_blob(co, min_len=200):
+    """Pull a nested payload out of a code object's constants.
+
+    PyObfuscate chains layers: the marshalled code object is itself a loader
+    (`exec((_)(b'...'))`) whose bytes constant holds the next payload. Reading
+    that constant statically keeps peeling without ever executing anything.
+    """
+    best = None
+    stack = [co]
+    while stack:
+        c = stack.pop()
+        for k in getattr(c, "co_consts", ()) or ():
+            if isinstance(k, CODE_TYPE):
+                stack.append(k)
+            elif isinstance(k, (bytes, bytearray)):
+                b = bytes(k)
+                if len(b) >= min_len and _blob_like(b) and (best is None or len(b) > len(best)):
+                    best = b
+            elif isinstance(k, str):
+                b = k.encode("utf-8", "ignore")
+                if len(b) >= min_len and _blob_like(b) and (best is None or len(b) > len(best)):
+                    best = b
+    return best
+
+
+def _b32(data):
+    """base32 decode that tolerates missing padding and lowercase."""
+    if isinstance(data, str):
+        data = data.encode("ascii", "ignore")
+    s = re.sub(rb"\s+", b"", data)
+    if not s:
+        raise ValueError("empty base32")
+    pad = (-len(s)) % 8
+    return base64.b32decode(s + b"=" * pad, casefold=True)
+
+
+# PyObfuscate (htr-tech) style loader:
+#   _ = lambda __ : __import__('marshal').loads(__import__('zlib').decompress(
+#       __import__('base64').b32decode(__[::-1]))); exec((_)(b'...'))
+_PYOBF = re.compile(rb"b32decode|lambda\s+__", re.I)
+
+
+def detect_template(text):
+    """Name the obfuscator template when the source matches a known one."""
+    if isinstance(text, str):
+        text = text.encode("utf-8", "ignore")
+    if _PYOBF.search(text or b"") and b"exec" in (text or b""):
+        return "PyObfuscate"
+    return None
+
+
 # ---------------------------------------------------------------- one layer
 
 def decode_layer(data, limit=DEFAULT_MAX_OUTPUT):
@@ -185,6 +250,14 @@ def decode_layer(data, limit=DEFAULT_MAX_OUTPUT):
     blob = _extract_blob(text)
     if blob:
         candidates += [
+            ("b32-rev + zlib + marshal",
+             lambda b=blob: marshal.loads(_bounded_decompress("zlib", _b32(b[::-1]), limit))),
+            ("b32 + zlib + marshal",
+             lambda b=blob: marshal.loads(_bounded_decompress("zlib", _b32(b), limit))),
+            ("b32-rev + zlib", lambda b=blob: _bounded_decompress("zlib", _b32(b[::-1]), limit)),
+            ("b32 + zlib", lambda b=blob: _bounded_decompress("zlib", _b32(b), limit)),
+            ("b32-rev + marshal", lambda b=blob: marshal.loads(_b32(b[::-1]))),
+            ("b32 + marshal", lambda b=blob: marshal.loads(_b32(b))),
             ("b64-rev + zlib", lambda b=blob: _bounded_decompress("zlib", base64.b64decode(b[::-1]), limit)),
             ("b64 + zlib", lambda b=blob: _bounded_decompress("zlib", base64.b64decode(b), limit)),
             ("b64 + marshal", lambda b=blob: marshal.loads(base64.b64decode(b))),
@@ -207,6 +280,17 @@ def decode_layer(data, limit=DEFAULT_MAX_OUTPUT):
         ("b64 + bz2", lambda: _bounded_decompress("bz2", base64.b64decode(raw), limit)),
         ("b64 + lzma", lambda: _bounded_decompress("lzma", base64.b64decode(raw), limit)),
         ("b64 + pickle", lambda: safe_pickle_loads(base64.b64decode(raw))),
+        ("b32-rev + zlib + marshal",
+         lambda: marshal.loads(_bounded_decompress("zlib", _b32(raw[::-1]), limit))),
+        ("b32 + zlib + marshal",
+         lambda: marshal.loads(_bounded_decompress("zlib", _b32(raw), limit))),
+        ("b32-rev + zlib", lambda: _bounded_decompress("zlib", _b32(raw[::-1]), limit)),
+        ("b32 + zlib", lambda: _bounded_decompress("zlib", _b32(raw), limit)),
+        ("b32-rev + marshal", lambda: marshal.loads(_b32(raw[::-1]))),
+        ("b32 + marshal", lambda: marshal.loads(_b32(raw))),
+        ("b32", lambda: _b32(raw)),
+        ("b32 + bz2", lambda: _bounded_decompress("bz2", _b32(raw), limit)),
+        ("b32 + lzma", lambda: _bounded_decompress("lzma", _b32(raw), limit)),
         ("bz2", lambda: _bounded_decompress("bz2", raw, limit)),
         ("lzma", lambda: _bounded_decompress("lzma", raw, limit)),
     ]
@@ -240,12 +324,13 @@ def _is_readable(text, kind):
 
 
 class Result(object):
-    def __init__(self, layers, output, kind, reason, readable=True):
+    def __init__(self, layers, output, kind, reason, readable=True, template=None):
         self.layers = layers          # list of method labels, outermost first
         self.output = output          # str
         self.kind = kind              # "source" | "disassembly" | "repr"
         self.reason = reason          # why the loop stopped
         self.readable = readable      # False when the last layer is binary junk
+        self.template = template      # known obfuscator template, when recognised
 
     @property
     def layer_count(self):
@@ -260,7 +345,26 @@ def _final_text(final, layers):
         buf = io.StringIO()
         dis.dis(final, file=buf)
         head = ("# PY-DEC: disassembly of a marshal-loaded code object\n"
-                "# layers: %s\n\n" % (" -> ".join(layers) if layers else "(none)"))
+                "# layers: %s\n" % (" -> ".join(layers) if layers else "(none)"))
+
+        # string constants are usually where the readable part lives
+        seen, consts = set(), []
+        stack = [final]
+        while stack and len(consts) < 400:
+            co = stack.pop()
+            for c in getattr(co, "co_consts", ()):
+                if isinstance(c, CODE_TYPE):
+                    stack.append(c)
+                elif isinstance(c, (str, bytes)) and len(c) > 2:
+                    t = c.decode("utf-8", "replace") if isinstance(c, bytes) else c
+                    if t not in seen:
+                        seen.add(t)
+                        consts.append(t)
+        if consts:
+            head += "\n# ---- string constants (%d) ----\n" % len(consts)
+            head += "\n".join("# " + c.replace("\n", "\\n")[:200] for c in consts)
+            head += "\n\n# ---- bytecode ----\n"
+
         return head + buf.getvalue(), "disassembly"
 
     if isinstance(final, (bytes, bytearray)):
@@ -285,6 +389,7 @@ def decode_chain(data, max_layers=DEFAULT_MAX_LAYERS, limit=DEFAULT_MAX_OUTPUT):
     current = data
     layers = []
     reason = "no more layers"
+    seen_code = set()
 
     for _ in range(max_layers):
         found = decode_layer(current, limit)
@@ -305,6 +410,25 @@ def decode_chain(data, max_layers=DEFAULT_MAX_LAYERS, limit=DEFAULT_MAX_OUTPUT):
         current = decoded
 
         if isinstance(current, CODE_TYPE):
+            sig = (len(current.co_code), hash(current.co_code))
+            if sig in seen_code:
+                reason = "code object repeated"
+                break
+            seen_code.add(sig)
+            inner = _code_blob(current)
+            if inner is not None:
+                # only follow it when it really peels into another layer, so a
+                # stray long string can never replace the real result
+                try:
+                    probe = decode_layer(inner, limit)
+                except DecodeTooLarge:
+                    raise
+                except Exception:
+                    probe = None
+                if probe is not None:
+                    reason = "nested loader"
+                    current = inner
+                    continue
             reason = "code object"
             break
 
@@ -323,8 +447,10 @@ def decode_chain(data, max_layers=DEFAULT_MAX_LAYERS, limit=DEFAULT_MAX_OUTPUT):
     else:
         reason = "hit max layers"
 
+    template = detect_template(_as_text(data)[1])
+
     if not layers:
-        return Result([], "", "source", "no layers", False)
+        return Result([], "", "source", "no layers", False, template)
 
     text, kind = _final_text(current, layers)
-    return Result(layers, text, kind, reason, _is_readable(text, kind))
+    return Result(layers, text, kind, reason, _is_readable(text, kind), template)
