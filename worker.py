@@ -26,6 +26,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def _limits(cpu_seconds, mem_bytes):
+    """Apply rlimits. Anything the platform refuses is skipped, never fatal.
+
+    On Android/Termux RLIMIT_AS in particular can make CPython fail to start at
+    all (bionic maps a lot of address space), so 0 means "no address-space cap".
+    """
     try:
         import resource
     except Exception:
@@ -36,7 +41,8 @@ def _limits(cpu_seconds, mem_bytes):
         except Exception:
             pass
     _set(resource.RLIMIT_CPU, int(cpu_seconds))
-    _set(resource.RLIMIT_AS, int(mem_bytes))
+    if int(mem_bytes) > 0:
+        _set(resource.RLIMIT_AS, int(mem_bytes))
     _set(resource.RLIMIT_FSIZE, 8 * 1024 * 1024)
     _set(resource.RLIMIT_CORE, 0)
     _set(resource.RLIMIT_NPROC, 64)
