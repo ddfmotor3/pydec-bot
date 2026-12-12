@@ -1,16 +1,17 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # PY-DEC bot on Android/Termux — one-shot install.
 #
-# Usage (inside Termux, after copying the project zip to the phone):
-#   pkg install -y unzip curl && bash termux-install.sh pydec-bot.zip
+# Usage (inside Termux), either way:
+#   bash termux-install.sh pydec-bot.zip      # if you have the project as a zip
+#   bash termux-install.sh                    # if you are inside the project folder
 #
 # What it does: installs Python + uv, unpacks the bot, installs CPython 3.12 and
 # 3.14 side by side, asks for the bot token once, and starts the bot under a wake
 # lock so Android does not freeze it.
 
 set -e
-ZIP="${1:-pydec-bot.zip}"
-DIR="$HOME/pydec-bot"
+ZIP="${1:-}"
+DIR=""
 
 say() { printf '\033[1;36m▸\033[0m %s\n' "$*"; }
 
@@ -24,9 +25,16 @@ if ! command -v uv >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
-say "unpacking $ZIP"
-rm -rf "$DIR"; mkdir -p "$DIR"
-unzip -q -o "$ZIP" -d "$DIR"
+if [ -n "$ZIP" ] && [ -f "$ZIP" ]; then
+  say "unpacking $ZIP"
+  DIR="$HOME/pydec-bot"
+  rm -rf "$DIR"; mkdir -p "$DIR"
+  unzip -q -o "$ZIP" -d "$DIR"
+else
+  # run from inside the project (e.g. the folder you got from GitHub's Download ZIP)
+  DIR="$(cd "$(dirname "$0")" && pwd)"
+  say "using the files in $DIR"
+fi
 
 say "installing CPython 3.12 and 3.14 (takes a minute)"
 uv python install 3.12 3.14
